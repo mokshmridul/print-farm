@@ -1,5 +1,5 @@
 import { readdirSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { MATERIAL_IDS } from "@print/shared";
 import { MACHINE_PROFILE, config, filamentProfile, stubSlicerEnabled } from "./config";
 

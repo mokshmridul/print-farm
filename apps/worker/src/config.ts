@@ -30,7 +30,6 @@ export function stubSlicerEnabled(
 const MAX_QUOTATION_RETENTION_DAYS = 90;
 
 export const config = {
-  redisUrl: str("REDIS_URL", "redis://localhost:6379"),
   /** OrcaSlicer AppRun entrypoint inside the worker image. */
   orcaBin: str("ORCA_BIN", "/opt/orca/AppRun"),
   /** The printer's generated profile set (printer-profiles.sh writes it to
@@ -66,7 +65,7 @@ export const config = {
   maxSessionUploadBytes: int("MAX_SESSION_UPLOAD_MB", 900) * 1024 * 1024,
   maxModelsPerSession: int("MAX_MODELS_PER_SESSION", 20),
   storageReserveBytes: int("STORAGE_RESERVE_MB", 2048) * 1024 * 1024,
-  slicerVersion: str("ORCA_VERSION", "2.5.1"),
+  slicerVersion: str("ORCA_VERSION", "2.5.3"),
   /** OrcaSlicer's bundled presets — what an uploaded preset's `inherits` names. */
   orcaProfilesRoot: str("ORCA_PROFILES_ROOT", "/opt/orca-profiles"),
   /** The owner's OrcaSlicer exports (printer/, process/, filament/), synced

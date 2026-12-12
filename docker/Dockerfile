@@ -3,21 +3,22 @@
 # print-farm: the whole print shop in one image.
 #
 #   docker run -d --name print-farm -p 127.0.0.1:7654:7654 \
-#     -e APP_ORIGIN=https://print.example.com -v print-data:/data \
-#     ghcr.io/mokshmridul/print-farm:latest
+#     -v ./data:/data ghcr.io/mokshmridul/print-farm:latest
 #
 # One container runs, under the s6-overlay supervisor:
-#   init      first-boot secrets, data-dir ownership, nginx/redis config, printer profiles
-#   postgres  PostgreSQL (127.0.0.1 only), data in /data/postgres
-#   redis     Redis (127.0.0.1 only, password-protected), data in /data/redis
-#   migrate   prisma migrate deploy + least-privilege runtime roles, then exits
-#   web       Next.js as the unprivileged nextjs user, on 127.0.0.1:3000
-#   worker    BullMQ slicing worker (root orchestrator; every OrcaSlicer and
+#   init      first-boot secrets, data-dir ownership, nginx config, printer profiles
+#   migrate   backup before an update, SQLite migrations, first-run setup code
+#   web       the Bun server (pages, /assets, /api) as the unprivileged storage
+#             user, on 127.0.0.1:3001
+#   worker    the slicing worker on Node (root orchestrator; every OrcaSlicer and
 #             parse job is dropped to its own credential-free uid)
 #   nginx     the only listener visible outside: :7654, plain HTTP
+#   settings  applies the owner's server settings (admin → Settings → Server)
 #
-# HTTPS is always provided in front of this container (your reverse proxy,
-# Cloudflare Tunnel, ...). See docs/SELF-HOSTING.md and docs/DEPLOYMENT.md.
+# Everything durable is in /data: the SQLite database, uploads, PDFs, generated
+# secrets, the printer's generated profiles and the owner's server settings.
+# HTTPS is provided in front of this container (your reverse proxy,
+# Cloudflare Tunnel, ...). See docs/SELF-HOSTING.md.
 #
 # Base is ubuntu:26.04 to match the glibc/webkit the upstream OrcaSlicer
 # AppImage is built against; the AppImage is extracted at build time because
@@ -26,24 +27,23 @@
 # Base images are written out on every FROM (not through an ARG) so Dependabot
 # can see and bump them; keep the ubuntu digests identical.
 
-# ---------- node runtime + build base ----------
+# ---------- node runtime ----------
 FROM node:24-bookworm-slim@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d AS node-runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+
+# ---------- bun runtime ----------
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun-runtime
 
 # ---------- OrcaSlicer: fetch + extract ----------
 # Upstream publishes no 26.04 AppImage; the Ubuntu2404 build is what ships, and
 # it runs on this base (verified by an image-level slice of a real STL). Keep
 # the AppImage name pinned to 2404 even as the base moves forward.
 FROM ubuntu:26.04@sha256:678c6550cc43645e08669028bc177f50be4e7c5b8cca677067b1914d4afc7a03 AS orca
-ARG ORCA_VERSION=2.5.1
-ARG ORCA_SHA256=073b8105c928356141db0ddbce88b81d52c7a9e2442f9baae0a9089c89ff04eb
+ARG ORCA_VERSION=2.5.3
+ARG ORCA_SHA256=9f267beb0d6264d0326c888616d2a5a81461acb847de1c44a5a3178b3049b89a
 ADD https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v${ORCA_VERSION}/OrcaSlicer_Linux_AppImage_Ubuntu2404_V${ORCA_VERSION}.AppImage /tmp/orca.AppImage
 # The headless worker never opens Orca's bundled GUI guide/include pages. Their
 # Swiper 7 copy is affected by GHSA-hmx5-qpq5-p643; remove the unused JavaScript
-# instead of carrying an exploitable package into the runtime. (2.5 no longer
-# ships the guide/ copy; the path stays listed in case a release brings it back.)
+# instead of carrying an exploitable package into the runtime.
 RUN echo "${ORCA_SHA256}  /tmp/orca.AppImage" | sha256sum -c - \
     && chmod +x /tmp/orca.AppImage \
     && cd /tmp \
@@ -51,10 +51,10 @@ RUN echo "${ORCA_SHA256}  /tmp/orca.AppImage" | sha256sum -c - \
     && rm -rf /tmp/squashfs-root/resources/web/guide/swiper \
         /tmp/squashfs-root/resources/web/include/swiper \
     && mv /tmp/squashfs-root /opt/orca \
-    # Orca runs as a per-job sandbox uid, never as the owner of these files. 2.5
-    # extracts ~400 directories (lib/, libexec/ with the AppRun helper, usr/…) as
-    # 0700 root, so every real slice failed with "Permission denied" while a
-    # root-run check passed. Make the tree world-readable, nothing writable.
+    # Orca runs as a per-job sandbox uid, never as the owner of these files.
+    # 2.5 extracts hundreds of directories as 0700 root, so every real slice
+    # failed with "Permission denied" while a root-run check passed. Make the
+    # tree world-readable, nothing writable.
     && chmod -R u+rwX,go+rX,go-w /opt/orca \
     && rm /tmp/orca.AppImage
 
@@ -64,7 +64,7 @@ RUN echo "${ORCA_SHA256}  /tmp/orca.AppImage" | sha256sum -c - \
 # JSON, so take the very presets those caches were built from: the release
 # tag's resources/profiles, pinned by commit. ORCA_SOURCE_COMMIT must be the
 # commit of tag v${ORCA_VERSION}; the check below fails the build otherwise.
-ARG ORCA_SOURCE_COMMIT=eef7710cb102fdb51a9bcdbd9efd61047f44774a
+ARG ORCA_SOURCE_COMMIT=40c05129f566f3aef354ef4f9a6b3761fc678365
 ADD https://github.com/OrcaSlicer/OrcaSlicer.git#${ORCA_SOURCE_COMMIT}:resources/profiles /tmp/orca-profiles
 # Keep only the preset JSON (covers, bed models and textures stay in /opt/orca),
 # and require every compiled cache to match its JSON's vendor version. The
@@ -106,46 +106,45 @@ RUN apt-get update && apt-get install -y --no-install-recommends xz-utils \
     && tar -C /s6root -Jxpf /tmp/s6-overlay-noarch.tar.xz \
     && tar -C /s6root -Jxpf /tmp/s6-overlay-x86_64.tar.xz
 
-# ---------- build: web (Next standalone), worker bundle, migrations, tools ----------
+# ---------- build: server dependency tree, worker bundles ----------
 FROM node-runtime AS build
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 RUN corepack enable && corepack prepare pnpm@11.12.0 --activate
-WORKDIR /app
+WORKDIR /build
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json tsconfig.base.json ./
 COPY packages/db/package.json packages/db/
 COPY packages/shared/package.json packages/shared/
 COPY packages/geometry/package.json packages/geometry/
-COPY apps/web/package.json apps/web/
+COPY apps/server/package.json apps/server/
 COPY apps/worker/package.json apps/worker/
-RUN pnpm install --frozen-lockfile --filter "@print/web..." --filter "@print/worker..."
+RUN pnpm install --frozen-lockfile --filter "@print/worker..."
 COPY packages ./packages
-COPY apps/web ./apps/web
+COPY apps/server ./apps/server
 COPY apps/worker ./apps/worker
-# The DB package has no local-workspace runtime dependency. Keep the proven
-# pnpm 9 deploy layout without globally injecting workspace packages into
-# development installs.
-RUN pnpm --filter @print/db generate \
-    && pnpm --filter @print/web build \
-    && pnpm --filter @print/worker build \
-    && pnpm --filter @print/db deploy --legacy /opt/migrate \
-    && pnpm --filter @print/worker deploy --legacy --prod /opt/worker-app \
-    && find /opt/worker-app -type f \( -name '*.test.ts' -o -name '*.test.js' \) -delete \
-    && rm -rf /opt/worker-app/test-fixtures /opt/worker-app/src /opt/worker-app/build.mjs /opt/worker-app/vitest.config.ts
-# Admin-password hashing with the lockfile's own bcryptjs — the library the
-# login route verifies with. Next bundles it into the server, so the standalone
-# output has no importable copy; bundle the helper into one self-contained file.
-RUN cd apps/worker && ./node_modules/.bin/esbuild ../web/scripts/hash-password.mjs \
-        --bundle --platform=node --format=esm --target=node24 \
-        --outfile=/opt/tools/hash-password.mjs
-# The root-side reader of the owner's server settings (/data/config/
-# settings.json), bundled the same way with the shared validation.
-RUN cd apps/worker && ./node_modules/.bin/esbuild src/read-settings.ts \
-        --bundle --platform=node --format=esm --target=node24 \
-        --outfile=/opt/tools/read-settings.mjs
+# The worker: every dependency is bundled into dist/, so its runtime needs no
+# node_modules — just the bundles and the manifest (ESM "type").
+RUN pnpm --filter @print/worker build \
+    && mkdir -p /opt/worker-app \
+    && cp -r apps/worker/dist apps/worker/package.json /opt/worker-app/
+# The server: Bun runs the TypeScript sources directly. A production-only
+# dependency tree, in a clean copy.
+RUN mkdir /opt/server-app \
+    && cp -r pnpm-workspace.yaml pnpm-lock.yaml package.json tsconfig.base.json packages /opt/server-app/ \
+    && mkdir /opt/server-app/apps \
+    && cp -r apps/server /opt/server-app/apps/server \
+    && cd /opt/server-app \
+    && find . -path '*/node_modules' -prune -exec rm -rf {} + \
+    && pnpm install --frozen-lockfile --prod --filter "@print/server..." \
+    # Tests and their fixtures never ship.
+    && find packages apps -path '*/node_modules' -prune -o -type f \
+        \( -name '*.test.ts' -o -name '*.test.tsx' \) -print0 | xargs -0 rm -f \
+    && rm -rf apps/server/test packages/*/fixtures \
+    && chmod -R a+rX,go-w /opt/server-app /opt/worker-app
 
 # ---------- runtime ----------
 FROM ubuntu:26.04@sha256:678c6550cc43645e08669028bc177f50be4e7c5b8cca677067b1914d4afc7a03
 
-ARG ORCA_VERSION=2.5.1
+ARG ORCA_VERSION=2.5.3
 ENV ORCA_VERSION=${ORCA_VERSION} \
     NODE_ENV=production \
     DEBIAN_FRONTEND=noninteractive \
@@ -158,15 +157,20 @@ ENV ORCA_VERSION=${ORCA_VERSION} \
     # Migrations on a large database and the first printer-profile generation
     # can take a while; never time out startup.
     S6_CMD_WAIT_FOR_SERVICES_MAXTIME=0 \
-    # Let PostgreSQL finish a fast shutdown before anything is killed.
     S6_KILL_GRACETIME=10000 \
     S6_SERVICES_GRACETIME=20000 \
     S6_VERBOSITY=1
 
 # OrcaSlicer runtime dependencies (GUI toolkit links even in CLI mode) + xvfb
 # for the virtual display; OpenCASCADE's DRAW harness (occt-draw) for STEP→STL
-# conversion in the parse sandbox; PostgreSQL, Redis and nginx for the stack.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# conversion in the parse sandbox; nginx in front. The base's own packages are
+# upgraded first, so a security fix published after the base image (apt's
+# CVE-2026-109518, say) doesn't wait for a new base digest. The base also
+# carries Canonical's pebble service manager outside dpkg, built with an old Go
+# toolchain; s6 is this image's supervisor, so it goes.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && rm -f /usr/bin/pebble \
+    && apt-get install -y --no-install-recommends \
         ca-certificates \
         xvfb \
         libgl1 \
@@ -180,25 +184,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         occt-draw \
         openssl \
         util-linux \
-        postgresql \
-        postgresql-client \
-        redis-server \
-        redis-tools \
         nginx \
     && rm -rf /var/lib/apt/lists/* \
-    # The package creates and would manage a default cluster; this image runs
-    # its own, in /data/postgres.
-    && pg_lsclusters -h | awk '{print $1, $2}' | while read -r ver name; do pg_dropcluster "$ver" "$name"; done \
     && rm -f /etc/nginx/sites-enabled/default \
     && sed -i 's/# en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen \
     # DRAW dlopens its plugins by unversioned soname (libTKXSDRAW.so, ...), but
-    # Ubuntu ships those symlinks only in the -dev packages. The versioned
-    # suffix tracks the OpenCASCADE release — .so.7 under 24.04's OCCT 7.6,
-    # .so.7.9 under 26.04's 7.9.2 — so derive the target rather than hardcode
-    # it. A hardcoded suffix that matches nothing is not caught by the shell:
-    # the unexpanded pattern is passed through literally and `ln -sf` happily
-    # creates a dangling link named "libTK*.so", so the image builds green and
-    # STEP conversion fails only at runtime. Assert instead.
+    # Ubuntu ships those symlinks only in the -dev packages. Derive the target
+    # rather than hardcode the OCCT version suffix, and assert the result: a
+    # pattern that matches nothing would otherwise build green and break STEP
+    # conversion only at runtime.
     && linked=0 \
     && for f in /usr/lib/x86_64-linux-gnu/libTK*.so.*; do \
            [ -e "$f" ] || continue; \
@@ -211,38 +205,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            exit 1; \
        fi
 
-# Copy the official Node image runtime instead of executing a remote repository
-# setup script. npm/Corepack/pnpm are build-time tools only: removing them
-# eliminates their archive/config parsers and associated advisory surface.
+# Node for the worker (its untrusted parse child's heap ceiling is a V8 flag),
+# Bun for the server. npm/Corepack/pnpm are build-time tools only.
 COPY --from=node-runtime /usr/local /usr/local
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
         /usr/local/bin/pnpm /usr/local/bin/pnpx /usr/local/bin/yarn /usr/local/bin/yarnpkg
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 
 COPY --from=s6 /s6root/ /
 COPY --from=orca /opt/orca /opt/orca
 COPY --from=orca /opt/orca-profiles /opt/orca-profiles
 
-# uid/gid 1001 owns the durable files (uploads, thumbnails, PDFs): the web runs
-# as it and the worker's STORAGE_UID/GID point at it. Slicer and parser jobs
-# get their own uids (1002+, 1003) and gids (3000+, 3100) at run time.
-RUN groupadd -g 1001 nextjs \
-    && useradd -M -d /nonexistent -s /usr/sbin/nologin -u 1001 -g 1001 nextjs
+# uid/gid 1001 owns the durable files and the database: the web runs as it and
+# the worker's STORAGE_UID/GID point at it. Slicer and parser jobs get their
+# own uids (1002+, 1003) and gids (3000+, 3100) at run time.
+RUN groupadd -g 1001 print \
+    && useradd -M -d /nonexistent -s /usr/sbin/nologin -u 1001 -g 1001 print
 
 WORKDIR /app
-# Next standalone bundle (monorepo layout: server.js lives at apps/web/server.js).
-COPY --from=build /app/apps/web/.next/standalone ./
-COPY --from=build /app/apps/web/.next/static ./apps/web/.next/static
-COPY --from=build /app/apps/web/public ./apps/web/public
-COPY --from=build /opt/worker-app ./worker
-# The schema and migrations arrive inside the deployed package itself, which is
-# also where migrate runs `prisma migrate deploy` from.
-COPY --from=build /opt/migrate /opt/migrate
-COPY --from=build /opt/tools /opt/tools
-COPY apps/web/scripts/validate-env.mjs \
-     apps/web/scripts/provision-database.mjs \
-     apps/web/scripts/seed-settings.mjs \
-     /app/scripts/
+COPY --from=build /opt/server-app /app
+COPY --from=build /opt/worker-app /app/worker
 COPY docker/proxy/nginx.conf /usr/local/lib/print-farm/nginx-site.conf.template
 COPY docker/rootfs/ /
 ARG VERSION=dev
@@ -251,19 +234,21 @@ ARG REVISION=unknown
 # list and for checking the owner's choice (vendor, model, preset, build volume).
 RUN chmod 0755 /usr/local/bin/print-farm /usr/local/lib/print-farm/*.sh \
     && find /etc/s6-overlay/s6-rc.d -name run -exec chmod 0755 {} + \
+    && find /etc/s6-overlay /etc/print-farm -type d -exec chmod 0755 {} + \
+    && find /etc/s6-overlay /etc/print-farm -type f -exec chmod a+r {} + \
     && printf 'print-farm %s (%s)\n' "${VERSION}" "${REVISION}" > /etc/print-farm/version \
     && mkdir -p /data /profiles \
     && node /app/worker/dist/profile-gen.js list > /etc/print-farm/printers.tsv \
-    && test "$(wc -l < /etc/print-farm/printers.tsv)" -gt 100
+    && test "$(wc -l < /etc/print-farm/printers.tsv)" -gt 100 \
+    && bun --version && node --version
 
 LABEL org.opencontainers.image.title="print-farm" \
-      org.opencontainers.image.description="Instant 3D-printing quotation system: web, slicing worker, PostgreSQL, Redis and nginx in one image" \
+      org.opencontainers.image.description="Instant 3D-printing quotation system: web, slicing worker (OrcaSlicer), SQLite and nginx in one image" \
+      org.opencontainers.image.source="https://github.com/mokshmridul/print-farm" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 
-# Everything durable: database, Redis, uploads, PDFs, generated secrets and
-# printer profiles. Back it up as one unit (docs/MAINTENANCE.md).
 VOLUME ["/data"]
 EXPOSE 7654
 HEALTHCHECK --interval=15s --timeout=10s --start-period=180s --retries=5 \

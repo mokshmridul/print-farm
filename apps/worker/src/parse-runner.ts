@@ -101,13 +101,15 @@ function runningAsRoot(): boolean {
  *  cgroup as the backstop. */
 const PARSE_CHILD_HEAP_MB = 1024;
 
-/** The bundled image ships dist/parse-child.js beside this module; the tsx dev
- * server runs straight from src, where the TS entry needs the tsx binary. */
+/** The image ships dist/parse-child.js beside this module and runs it with
+ * Node (the runtime the worker itself runs on in production, and the one that
+ * honours the heap ceiling below). From src — `bun src/index.ts` in
+ * development and tests — Bun runs the TS entry directly. */
 function defaultChildCommand(): string[] {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const bundled = join(moduleDir, "parse-child.js");
   if (existsSync(bundled)) return [process.execPath, bundled];
-  return [join(moduleDir, "../node_modules/.bin/tsx"), join(moduleDir, "parse-child.ts")];
+  return [process.execPath, join(moduleDir, "parse-child.ts")];
 }
 
 async function stageParseInput(
@@ -199,7 +201,7 @@ async function runChild(
       cwd,
       detached: true,
       // Minimal, explicit environment — never process.env: the orchestrator
-      // holds DB/Redis credentials and the child parses untrusted uploads.
+      // holds the database path and secrets, and the child parses untrusted uploads.
       env: {
         PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         LANG: process.env.LANG ?? "en_US.UTF-8",
@@ -211,8 +213,7 @@ async function runChild(
         // the value was measured. A fixed constant, not read from process.env:
         // the child's environment stays a deliberate, minimal, auditable set.
         NODE_OPTIONS: `--max-old-space-size=${PARSE_CHILD_HEAP_MB}`,
-        // Not sensitive, and Next's ProcessEnv augmentation marks it required
-        // wherever the web tsconfig typechecks these worker sources.
+        // Not sensitive; parse-child reads it for its development checks.
         NODE_ENV: process.env.NODE_ENV,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -230,7 +231,6 @@ async function runChild(
 
     let finished = false;
     let timedOut = false;
-    // eslint-disable-next-line prefer-const
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = async (code: number | null, signal: NodeJS.Signals | null) => {
       if (finished) return;

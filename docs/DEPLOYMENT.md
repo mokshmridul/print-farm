@@ -6,13 +6,13 @@ a private/LAN/Tailscale route.
 
 ```text
 Internet -> public reverse proxy (TLS) -> private route -> :7654 print-farm container
-                                                            nginx -> web (127.0.0.1:3000)
-                                                            worker, PostgreSQL, Redis (127.0.0.1 only)
+                                                            nginx -> web (Bun, 127.0.0.1:3001)
+                                                            worker (OrcaSlicer), SQLite in /data/db
 ```
 
 Inside, the s6-overlay supervisor starts `init` (data-dir ownership, first-boot
-secrets, rendered configs, printer profiles), PostgreSQL, Redis, a one-shot
-`migrate` (Prisma migrations + least-privilege roles), then the web, the worker
+secrets, rendered configs, printer profiles), a one-shot `migrate` (a backup
+before a new version, then SQLite migrations), then the web, the worker
 and nginx. If `init` or `migrate` fails, the container stops instead of serving
 a half-started shop. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -32,10 +32,10 @@ cp .env.example .env
 chmod 0600 .env
 ```
 
-There are no database or Redis passwords to generate: the container creates
-them on first boot (64 hex characters each, from `openssl rand`) and keeps them
-root-only in `/data/secrets`, along with the session secret. The web role, the
-worker role and the schema owner each get their own.
+There are no secrets to generate: the container creates the session secret on
+first boot (64 hex characters, from `openssl rand`) and keeps it root-only in
+`/data/secrets`. The admin password is created in the browser on first visit,
+with the one-time setup code from the container log.
 
 Set:
 
@@ -73,13 +73,10 @@ forwarder is trusted: every peer is served as itself. That suits a local test,
 never production behind a proxy, where every visitor would share the proxy's
 rate limits.
 
-Migrations and role provisioning run on every start, before web and worker.
-To rerun them deliberately (after restoring a dump, say), restart the
-container, or use `print-farm restore`, which re-provisions by itself.
+Migrations run on every start, before web and worker. `print-farm restore`
+migrates the snapshot it restores by itself.
 
-The image is large because it includes OrcaSlicer. For encrypted bind-mounted
-storage, include `docker-compose.vault.yml` as described in
-[STORAGE_VAULT_LXC.md](STORAGE_VAULT_LXC.md).
+The image is large because it includes OrcaSlicer.
 
 Check health from inside the container, where the transport allowlist does not
 apply:
@@ -223,13 +220,14 @@ second publicly reachable path to port 7654.
 docker compose logs -f --tail 100
 docker compose restart
 docker compose pull && docker compose up -d     # new image
-docker compose exec -T print-farm print-farm backup > print.pgdump
+docker compose exec -T print-farm print-farm backup > print.sqlite
 ```
 
 Review migration SQL, image-digest updates, CI scans, backups, and the Orca
 smoke gate before deploying. See [MAINTENANCE.md](MAINTENANCE.md) and
 [SECURITY.md](SECURITY.md).
 
-Only the container's nginx listens outside it. PostgreSQL, Redis and the web
-listen on 127.0.0.1 inside the container, each password-protected; the web and
-worker connect with separate least-privilege database roles.
+Only the container's nginx listens outside it. The web listens on 127.0.0.1
+inside the container; the database is a file in `/data/db` owned by the web's
+unprivileged user, which the worker's orchestrator shares and the sandboxed
+slicer jobs cannot read.

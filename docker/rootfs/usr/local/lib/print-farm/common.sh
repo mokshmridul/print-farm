@@ -8,8 +8,8 @@ export PATH=/command:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 
 DATA_DIR=/data
 SECRETS_DIR=$DATA_DIR/secrets
-PG_DATA=$DATA_DIR/postgres
-REDIS_DATA=$DATA_DIR/redis
+DB_DIR=$DATA_DIR/db
+DB_FILE=$DB_DIR/print.sqlite
 UPLOAD_DIR=$DATA_DIR/uploads
 PDF_DIR=$DATA_DIR/pdfs
 PRINTER_DIR=$DATA_DIR/printer
@@ -18,27 +18,21 @@ PROFILES_DIR=/profiles
 CONFIG_DIR=$DATA_DIR/config
 SETTINGS_FILE=$CONFIG_DIR/settings.json
 BACKUP_DIR=$DATA_DIR/backups
+# Root-owned (0711) staging for a database being restored: the storage user
+# can read a file put there for it, but can't create, swap or link anything.
+STAGE_DIR=$DATA_DIR/.restore-stage
 PRINTERS_LIST=/etc/print-farm/printers.tsv
 LIB_DIR=/usr/local/lib/print-farm
 # s6-overlay snapshots the container's environment here, one file per variable.
 CONTAINER_ENV=/run/s6/container_environment
 
-DB_NAME=print
-OWNER_ROLE=print_owner
-WEB_ROLE=print_web
-WORKER_ROLE=print_worker
-PG_HOST=127.0.0.1
-PG_PORT=5432
-PG_SOCKET_DIR=/run/postgresql
-REDIS_PORT=6379
+WEB_PORT=3001
 
-# uid/gid that owns durable files (web runs as it; the worker's STORAGE_UID).
-STORAGE_USER=nextjs
+# uid/gid that owns durable files and the database (the web runs as it; the
+# worker's STORAGE_UID).
+STORAGE_USER=print
 STORAGE_UID=1001
 STORAGE_GID=1001
-
-PG_BIN=$(find /usr/lib/postgresql -mindepth 2 -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n1)
-PG_MAJOR=$(basename "$(dirname "$PG_BIN")")
 
 log() { printf '[%s] %s\n' "${PF_COMPONENT:-print-farm}" "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
@@ -82,7 +76,7 @@ admin_password_hash() {
 # line, never evaluated; conf reads one, an environment variable winning.
 load_settings() {
   local out=$RUN_DIR/settings.env
-  if node /opt/tools/read-settings.mjs "$SETTINGS_FILE" "$PRINTERS_LIST" > "$out.tmp"; then
+  if node /app/worker/dist/read-settings.js "$SETTINGS_FILE" "$PRINTERS_LIST" > "$out.tmp"; then
     mv "$out.tmp" "$out"
     chmod 0600 "$out"
   else
@@ -130,18 +124,18 @@ render_nginx() {
   mv /run/nginx/site.conf.new /run/nginx/site.conf
 }
 
-db_url() { # role secret-name
-  printf 'postgresql://%s:%s@%s:%s/%s' "$1" "$(secret "$2")" "$PG_HOST" "$PG_PORT" "$DB_NAME"
-}
-owner_db_url()  { db_url "$OWNER_ROLE" postgres-owner-password; }
-web_db_url()    { db_url "$WEB_ROLE" postgres-web-password; }
-worker_db_url() { db_url "$WORKER_ROLE" postgres-worker-password; }
-redis_url()     { printf 'redis://:%s@127.0.0.1:%s' "$(secret redis-password)" "$REDIS_PORT"; }
-
-# psql as the PostgreSQL superuser over the local socket (peer authentication:
-# only the postgres OS user can do this).
-psql_super() {
-  s6-setuidgid postgres psql -X -q -v ON_ERROR_STOP=1 -h "$PG_SOCKET_DIR" -p "$PG_PORT" -U postgres "$@"
+# sqlite_js JS — run JS under Bun as the storage user, with `db` open on the
+# database (bun:sqlite) and the variables in the SQL_* environment readable.
+# Values travel in the environment, never on a command line.
+sqlite_js() {
+  local js=$1
+  shift
+  local -a env=(PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp "DB=$DB_FILE" "$@")
+  ( exec_with_env env s6-setuidgid "$STORAGE_USER" bun -e "
+    const { Database } = require('bun:sqlite');
+    const db = new Database(process.env.DB);
+    db.exec('PRAGMA busy_timeout = 10000');
+    $js" )
 }
 
 # Run a service's environment from scratch: only what is listed reaches it.
@@ -168,6 +162,14 @@ advanced_profiles() {
 }
 
 svc_restart() { s6-svc -r "/run/service/$1"; }
+
+# root_keep SRC DEST — move a file the storage user wrote into a root-only
+# place as root's own, refusing anything but a plain file (never a link it
+# could have planted to point chown/chmod elsewhere).
+root_keep() {
+  [ -f "$1" ] && [ ! -L "$1" ] || { rm -f "$1"; return 1; }
+  mv -T "$1" "$2" && [ ! -L "$2" ] && chown -h root:root "$2" && chmod 0600 "$2"
+}
 
 # exec_with_env ARRAY CMD... — exec CMD with exactly the NAME=value pairs in
 # ARRAY as its environment. The values are exported, never put on a command

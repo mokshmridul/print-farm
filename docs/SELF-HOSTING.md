@@ -1,7 +1,7 @@
 # Run your own print shop
 
 The whole shop is **one Docker image** (`ghcr.io/mokshmridul/print-farm`): the
-website, the OrcaSlicer worker, PostgreSQL, Redis and nginx run together in one
+website, the OrcaSlicer worker, its SQLite database and nginx run together in one
 container, with everything durable in one folder. You deploy it like any other
 self-hosted image — Sonarr, Radarr, Immich — with a compose file, and set it
 up in the browser on first boot.
@@ -232,24 +232,24 @@ docker compose pull && docker compose up -d
 ```
 
 (or let Watchtower do it). When a new version starts, it first **backs up the
-database** to `data/backups/before-update-<time>.pgdump` (the five newest are
+database** to `data/backups/before-update-<time>.sqlite` (the five newest are
 kept), then migrates it. To go back: pin the previous image in the compose file
 (`ghcr.io/mokshmridul/print-farm:sha-<commit>`; every commit on `main` is
 published with its own tag), `docker compose up -d`, and restore the backup
 taken before the update:
 
 ```bash
-docker exec -i print-farm print-farm restore < data/backups/before-update-<time>.pgdump
+docker exec -i print-farm print-farm restore < data/backups/before-update-<time>.sqlite
 ```
 
 ## Backups
 
 Back up the whole `data/` folder (and `profiles/`, if you use it) — stop the
-container first for a consistent copy, or take a live database dump:
+container first for a consistent copy, or take a live database snapshot:
 
 ```bash
-docker exec print-farm print-farm backup > print.pgdump      # database only
-docker exec -i print-farm print-farm restore < print.pgdump   # put it back
+docker exec print-farm print-farm backup > print.sqlite      # database only
+docker exec -i print-farm print-farm restore < print.sqlite   # put it back
 ```
 
 Admin → Settings → *Backup* downloads your shop settings and presets as one
@@ -260,10 +260,10 @@ file, to restore on a fresh shop.
 | Path | What it holds |
 | --- | --- |
 | `data/config/settings.json` | Server settings (web address, reverse proxy, printer from the list). |
-| `data/postgres/`, `data/redis/` | The database and queue. Root/service-only. |
+| `data/db/` | The SQLite database (records, job queue, rate limits). Service-only. |
 | `data/uploads/`, `data/pdfs/` | Customer models, thumbnails and quotation PDFs. |
 | `data/printer/` | The printer's generated machine and process presets. |
-| `data/secrets/` | Generated database, Redis and session secrets; the setup code until it's used. Root-only. |
+| `data/secrets/` | The generated session secret; the setup code until it's used. Root-only. |
 | `data/backups/` | Database backups taken before each update. |
 | `profiles/` | Your OrcaSlicer exports, if you use the profiles folder. Read-only to the shop. |
 
@@ -271,7 +271,7 @@ Useful commands:
 
 ```bash
 docker compose ps                                   # is it up (and healthy)?
-docker compose logs -f --tail 100                   # all of it: web, worker, database…
+docker compose logs -f --tail 100                   # all of it: web, worker, nginx…
 docker compose restart                              # restart everything
 docker exec print-farm print-farm --help            # maintenance commands
 ```
@@ -290,16 +290,13 @@ docker exec print-farm print-farm --help            # maintenance commands
 - **`ERR_SSL_PROTOCOL_ERROR`, page unstyled.** You opened the shop at its local
   address after setting an `https://` web address: open it at that address.
 
-## Moving from an installer-based install
+## Moving from an earlier version
 
-Earlier versions were set up with `install.sh`. To switch: stop it
-(`docker compose down` in its folder), copy its `data/` folder next to the new
-compose file, and start the new one. Your database, uploads and admin password
-come across (the password is moved into the database on first start). Settings
-the installer kept in `.env` (`APP_ORIGIN`, `TRUSTED_PROXY_CIDR`,
-`PRINTER_MACHINE`, API keys) still work if you copy that `.env` too; or set them
-in the browser and leave it out (a `TRUSTED_PROXY_CIDR` the installer set to the Docker gateway should become *A reverse proxy on this computer* in Settings → Server, as the network is no longer pinned). Data still in the old `print_data` Docker
-volume: `docker run --rm -v print_data:/from -v "$PWD/data":/to alpine cp -a /from/. /to/`.
+Versions before the move to SQLite (the installer, and the first single image
+with PostgreSQL and Redis inside) keep their database in a form this image
+doesn't read. Start this one with a fresh `data/` folder and set the shop up
+again; Admin → Settings → *Backup* from the old shop restores its settings
+and presets in one go.
 
 ## For the maintainer
 

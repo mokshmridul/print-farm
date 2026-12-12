@@ -16,8 +16,6 @@ concurrency:
 
 env:
   APP_ORIGIN: https://example.invalid
-  DATABASE_URL: postgresql://print_web:ci-runtime-password-00000000000000000000@localhost:5432/print
-  REDIS_URL: redis://:ci-redis-password-000000000000000000000@localhost:6379
   SESSION_SECRET: ci-session-secret-000000000000000000000000000000000000000000000000
   ADMIN_PASSWORD_HASH: $2b$12$LQv3c1yqBWXv6LoYh5pCjOaFh5SwmP7j8WbWm5CDhP5Rw1G2uQ0eW
 
@@ -45,37 +43,6 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    env:
-      DATABASE_URL: postgresql://print_web:ci-web-password-00000000000000000000000000@127.0.0.1:5432/print_integration
-      REDIS_URL: redis://:ci-redis-password-000000000000000000000@127.0.0.1:6379
-    services:
-      postgres:
-        image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
-        env:
-          POSTGRES_USER: print_owner
-          POSTGRES_PASSWORD: ci-owner-password-000000000000000000000000
-          POSTGRES_DB: print_integration
-        ports:
-          - "127.0.0.1:5432:5432"
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U print_owner -d print_integration"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-          --health-start-period 5s
-      redis:
-        image: redis:7-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
-        env:
-          REDISCLI_AUTH: ci-redis-password-000000000000000000000
-        command: redis-server --requirepass ci-redis-password-000000000000000000000
-        ports:
-          - "127.0.0.1:6379:6379"
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-          --health-start-period 5s
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,20 +118,35 @@ jobs:
         env:
           NGINX_IMAGE: nginx:alpine@sha256:54f2a904c251d5a34adf545a72d32515a15e08418dae0266e23be2e18c66fefa
         run: docker/proxy/body-limits-test.sh
+      - name: Verify proxy request-body limits
+        # `nginx -t` cannot see this class of mistake: a route that accepts large
+        # bodies but was never granted an allowance is valid configuration that
+        # returns 413 for every real payload, with no application log to explain
+        # it because the request never reaches the app. That is how the showcase
+        # photo upload shipped broken.
+        env:
+          NGINX_IMAGE: nginx:alpine@sha256:54f2a904c251d5a34adf545a72d32515a15e08418dae0266e23be2e18c66fefa
+        run: docker/proxy/body-limits-test.sh
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Enable pinned pnpm
         run: corepack enable && corepack prepare pnpm@11.12.0 --activate
 
+      - name: Install pinned Bun
+        # Copied out of the same digest-pinned image the API server runs on, so
+        # tests and production use one Bun build and no extra action is trusted.
+        run: |
+          id=$(docker create oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18)
+          sudo docker cp "$id:/usr/local/bin/bun" /usr/local/bin/bun
+          docker rm "$id" >/dev/null
+          bun --version
+
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Verify PostgreSQL client
-        run: psql --version
 
       - name: Install OpenCASCADE DRAW (STEP converter)
         run: |
@@ -188,26 +170,8 @@ jobs:
             exit 1
           fi
 
-      - name: Generate Prisma client
-        run: pnpm --filter @print/db generate
-
-      - name: Deploy integration database schema
-        env:
-          DATABASE_URL: postgresql://print_owner:ci-owner-password-000000000000000000000000@127.0.0.1:5432/print_integration
-        run: pnpm --filter @print/db migrate:deploy
-
-      - name: Provision integration database roles
-        env:
-          MIGRATION_DATABASE_URL: postgresql://print_owner:ci-owner-password-000000000000000000000000@127.0.0.1:5432/print_integration
-          WEB_DATABASE_URL: postgresql://print_web:ci-web-password-00000000000000000000000000@127.0.0.1:5432/print_integration
-          WORKER_DATABASE_URL: postgresql://print_worker:ci-worker-password-0000000000000000000000@127.0.0.1:5432/print_integration
-        run: node apps/web/scripts/provision-database.mjs
-
       - name: Audit dependencies
         run: pnpm audit --audit-level low
-
-      - name: Lint
-        run: pnpm lint
 
       - name: Typecheck
         run: pnpm -r typecheck
@@ -215,32 +179,11 @@ jobs:
       - name: Test
         run: pnpm -r test
 
-      - name: Give the test shop a filament preset
-        # No material has a built-in preset: until one of the owner's is live,
-        # nothing is on sale and every customer route answers SHOP_NOT_READY.
-        # One live PLA row, as a passed upload leaves it.
-        env:
-          MIGRATION_DATABASE_URL: postgresql://print_owner:ci-owner-password-000000000000000000000000@127.0.0.1:5432/print_integration
-        run: |
-          psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -c "
-            INSERT INTO \"SlicerProfileUpload\" (id, \"batchId\", slot, \"originalName\", \"presetName\", raw, flattened, meta, status, \"testGrams\")
-            VALUES (gen_random_uuid(), gen_random_uuid(), 'filament:PLA', 'ci-pla.json', 'CI PLA',
-              '{\"name\": \"CI PLA\", \"inherits\": \"Generic PLA @System\"}',
-              '{\"type\": \"filament\", \"name\": \"CI PLA\", \"filament_type\": [\"PLA\"], \"filament_density\": [\"1.24\"]}',
-              '{\"presetName\": \"CI PLA\"}', 'ACTIVE', 3.8);"
-
-      - name: Integration test
-        env:
-          MIGRATION_DATABASE_URL: postgresql://print_owner:ci-owner-password-000000000000000000000000@127.0.0.1:5432/print_integration
-          WORKER_DATABASE_URL: postgresql://print_worker:ci-worker-password-0000000000000000000000@127.0.0.1:5432/print_integration
-        run: pnpm --filter @print/web test:integration
-
       - name: Full HTTP quotation flow
         shell: bash
         env:
-          APP_ORIGIN: http://127.0.0.1:3000
-          REDIS_URL: redis://:ci-redis-password-000000000000000000000@127.0.0.1:6379/1
-          WORKER_DATABASE_URL: postgresql://print_worker:ci-worker-password-0000000000000000000000@127.0.0.1:5432/print_integration
+          APP_ORIGIN: http://127.0.0.1:3001
+          PORT: "3001"
           STORAGE_RESERVE_MB: "1"
           MAX_UPLOAD_MB: "10"
           MAX_SESSION_UPLOAD_MB: "20"
@@ -248,59 +191,58 @@ jobs:
           WORKER_CONCURRENCY: "1"
         run: |
           set -euo pipefail
-          # A configured printer (the hand-written test set): with none the
-          # shop takes no quotes, and every customer route answers SHOP_NOT_READY.
-          export PRINTER_SPEC_FILE="$GITHUB_WORKSPACE/apps/worker/test-fixtures/profile-set/printer.json"
-          export PROFILES_DIR="$GITHUB_WORKSPACE/apps/worker/test-fixtures/profile-set"
           flow_root="$(mktemp -d)"
-          web_log="$flow_root/web.log"
+          api_log="$flow_root/api.log"
           worker_log="$flow_root/worker.log"
-          web_pid=""
+          api_pid=""
           worker_pid=""
 
           cleanup() {
             status=$?
             trap - EXIT
-            for pid in "$web_pid" "$worker_pid"; do
+            for pid in "$api_pid" "$worker_pid"; do
               if [[ -n "$pid" ]]; then kill -TERM -- "-$pid" 2>/dev/null || true; fi
             done
             for _ in {1..50}; do
               alive=0
-              for pid in "$web_pid" "$worker_pid"; do
+              for pid in "$api_pid" "$worker_pid"; do
                 if [[ -n "$pid" ]] && kill -0 -- "-$pid" 2>/dev/null; then alive=1; fi
               done
               if (( alive == 0 )); then break; fi
               sleep 0.1
             done
-            for pid in "$web_pid" "$worker_pid"; do
+            for pid in "$api_pid" "$worker_pid"; do
               if [[ -n "$pid" ]]; then kill -KILL -- "-$pid" 2>/dev/null || true; fi
             done
-            for pid in "$web_pid" "$worker_pid"; do
+            for pid in "$api_pid" "$worker_pid"; do
               if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
             done
             if (( status != 0 )); then
-              tail -n 200 "$web_log" "$worker_log" >&2 || true
+              tail -n 200 "$api_log" "$worker_log" >&2 || true
             fi
             rm -rf "$flow_root"
             exit "$status"
           }
           trap cleanup EXIT
 
+          # One disposable database file shared by api and worker, as in production.
+          export DATABASE_PATH="$flow_root/flow-integration.sqlite"
+          pnpm --filter @print/db migrate
           export UPLOAD_DIR="$flow_root/uploads"
           export PDF_DIR="$flow_root/pdfs"
           export SLICE_WORK_DIR="$flow_root/slice-jobs"
 
-          setsid pnpm --filter @print/web dev >"$web_log" 2>&1 &
-          web_pid=$!
+          # The flow exercises the API only, so it talks to the server directly.
+          setsid pnpm --filter @print/server start >"$api_log" 2>&1 &
+          api_pid=$!
           setsid env \
             NODE_ENV=test \
             STUB_SLICER=true \
             ORCA_BIN=/definitely-not-installed/orca \
-            DATABASE_URL="$WORKER_DATABASE_URL" \
             pnpm --filter @print/worker start >"$worker_log" 2>&1 &
           worker_pid=$!
 
-          STUB_SLICER=true pnpm --filter @print/web test:flow
+          STUB_SLICER=true pnpm --filter @print/server test:flow
 
       - name: Build
         run: pnpm build
@@ -332,7 +274,7 @@ jobs:
           persist-credentials: false
 
       - name: Reclaim runner disk
-        # The image carries Ubuntu, OpenCASCADE, PostgreSQL and the OrcaSlicer
+        # The image carries Ubuntu, OpenCASCADE, Node, Bun and the OrcaSlicer
         # AppImage; the runner's preinstalled toolchains are the easiest few GB
         # to give back and none of them are used here.
         run: |
@@ -370,7 +312,7 @@ jobs:
         run: scripts/ci/image-smoke.sh print-farm:ci
 
   # Publishes only what every check above passed on: the same Dockerfile and
-  # build cache, pushed as :sha-<7 hex> (what update.sh pins installs to) and
+  # build cache, pushed as :sha-<7 hex> (to pin or roll back to) and
   # :latest.
   publish:
     name: Publish image
@@ -436,21 +378,25 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: javascript-typescript
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - name: Install and build
         run: |
+          # The worker bundle is built by Bun (same pinned binary as the verify job).
+          id=$(docker create oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18)
+          sudo docker cp "$id:/usr/local/bin/bun" /usr/local/bin/bun
+          docker rm "$id" >/dev/null
           corepack enable
           corepack prepare pnpm@11.12.0 --activate
           pnpm install --frozen-lockfile
           pnpm build
 
       - name: Analyze
-        uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5

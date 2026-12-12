@@ -40,22 +40,21 @@ the shop about it in admin → Settings → Server. See
 
 | Area | Tech |
 | --- | --- |
-| Web (UI + API) | Next.js 15 App Router, TypeScript, Tailwind v4 |
-| 3D preview | three.js (dynamic, client-only) |
-| Slicing worker | OrcaSlicer headless + BullMQ |
-| Data | PostgreSQL + Prisma |
-| Queue / cache / rate limits | Redis |
+| Web (pages + API) | Bun server, server-rendered HTML, TypeScript, small bundled client scripts |
+| 3D preview | three.js (client-only) |
+| Slicing worker | OrcaSlicer 2.5.3 headless, on Node, with a job queue in SQLite |
+| Data | SQLite (one file, WAL): records, job queue, rate limits, cache |
 | PDF | @react-pdf/renderer |
-| Deploy | One image: nginx · web · worker · PostgreSQL · Redis under s6-overlay |
+| Deploy | One image: nginx · web · worker under s6-overlay; everything durable in `/data` |
 
 ## Repository layout
 
 ```
 print/
-├── apps/web/        Next.js app (routes, components, lib)
-├── apps/worker/     BullMQ worker: OrcaSlicer runner, thumbnails, retention
+├── apps/server/     Bun server: API routes (app/api), pages, client scripts, lib
+├── apps/worker/     slicing worker: OrcaSlicer runner, thumbnails, retention, profiles
 ├── packages/
-│   ├── db/          Prisma schema + client singleton
+│   ├── db/          SQLite access, migrations, the job queue
 │   ├── shared/      catalog, pricing engine, zod schemas, helpers
 │   └── geometry/    STL/3MF/OBJ/AMF parser (bbox, volume, triangle soup)
 ├── docker/          the image: Dockerfile, s6 services + scripts (rootfs/), nginx site config
@@ -65,25 +64,22 @@ print/
 ## Quick start (development)
 
 ```bash
-pnpm install --frozen-lockfile                            # Node.js >= 24
-docker compose -f docker-compose.dev.yml up -d        # Postgres + Redis
-# create apps/web/.env.local as documented in docs/INSTALL.md
-DATABASE_URL=postgresql://print:print@localhost:5433/print \
-  pnpm --filter @print/db migrate:dev
-pnpm --filter @print/web dev                           # web on :3000
+pnpm install --frozen-lockfile                 # Node.js >= 24, Bun >= 1.4
+DATABASE_PATH=./.data/print.sqlite bun packages/db/src/cli.ts packages/db/migrations
+cd apps/server && DATABASE_PATH=../../.data/print.sqlite bun --watch index.ts   # :3001
+pnpm -r test                                    # bun test in every package
 ```
 
-The native slicer worker should run inside the image, not under a
-credential-bearing local user. See the install guide for end-to-end slicing.
+Slicing needs OrcaSlicer and its sandbox, so run the real thing as the image:
+`docker compose up -d --build` builds and starts it on port 7654.
 
-See [docs/INSTALL.md](docs/INSTALL.md) for the full walkthrough and
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production.
+See [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md) to run a shop and
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for reverse proxies and production.
 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) — how the pieces fit together
-- [Install](docs/INSTALL.md) — local development
-- [Self-hosting](docs/SELF-HOSTING.md) — one-command install, updates, rollback
+- [Self-hosting](docs/SELF-HOSTING.md) — compose file, first run, updates, rollback
 - [Deployment](docs/DEPLOYMENT.md) — production, proxy topology, the VPS edge
 - [Environment](docs/ENV.md) — every variable
 - [Database](docs/DATABASE.md) — schema and migrations
@@ -93,4 +89,3 @@ See [docs/INSTALL.md](docs/INSTALL.md) for the full walkthrough and
 - [Maintenance](docs/MAINTENANCE.md) — backups, retention, upgrades
 - [Security](docs/SECURITY.md) — threat model, mitigations, residual risks
 - [Hardening review](docs/HARDENING.md) — independent findings and remediation status
-- [Storage vault + LXC](docs/STORAGE_VAULT_LXC.md) — encrypted `/dev/sde1` layout and migration

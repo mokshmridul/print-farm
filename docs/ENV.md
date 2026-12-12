@@ -29,12 +29,10 @@ passes the original transport peer internally as `X-Proxy-Peer-IP`.
 
 ### Generated inside the container
 
-`DATABASE_URL`, `REDIS_URL` and the worker's and schema owner's database URLs
-are not configured: on first boot the container generates a distinct 64-hex
-password for the schema owner (`print_owner`), the web role (`print_web`), the
-worker role (`print_worker`) and Redis, keeps them root-only in `/data/secrets`,
-and builds each process's URLs from them. Every start re-applies the role
-passwords and least-privilege grants before web and worker run.
+`DATABASE_PATH` is not configured: the database is `/data/db/print.sqlite`,
+owned by the web's unprivileged user. `SESSION_SECRET` is generated on first
+boot (64 hex characters) and kept root-only in `/data/secrets` unless the
+environment pins one.
 
 ## Session/admin secrets
 
@@ -88,7 +86,6 @@ one. Review vendor retention/access terms before enabling it.
 | `UPLOAD_RETENTION_HOURS` | `48` | Unattached upload lifetime. This and the two below apply until admin → Settings → File clean-up is saved. |
 | `FILE_RETENTION_DAYS` | `30` | Model-file lifetime after all referencing quotations are terminal and old. Quotation/model rows and PDFs remain until the quotation sweep. |
 | `QUOTATION_RETENTION_DAYS` | `90` | Deletion threshold measured from `updatedAt` for `COMPLETED`, `DELIVERED`, and `CANCELLED` quotations. Policy caps the threshold at 90 days, so larger values are reduced to 90; the next daily sweep deletes the quotation and its customer/contact/address data, items/history, PDF, and models that become unreferenced. Non-terminal quotations do not age out. |
-| `PRINT_DB_DIR`, `PRINT_UPLOAD_DIR`, `PRINT_PDF_DIR`, `PRINT_REDIS_DIR` | none | Required host paths when using `docker-compose.vault.yml`. |
 
 ## Worker
 
@@ -107,7 +104,7 @@ one. Review vendor retention/access terms before enabling it.
 | `STORAGE_UID` / `STORAGE_GID` | `1001` / `1001` | Durable storage owner. |
 | `LOG_LEVEL` | `info` | Structured web/worker log level. |
 | `ALLOW_INSECURE_SLICER` | false | Dangerous local-development escape hatch. Ignored in production; never deploy it. |
-| `STUB_SLICER` | false | Source-run HTTP-flow harness only. Literal `true` requires `NODE_ENV=development` or `test`; worker startup refuses it otherwise. It writes synthetic cache rows, so use only disposable integration PostgreSQL and Redis stores. Intentionally absent from Compose. |
+| `STUB_SLICER` | false | Source-run HTTP-flow harness only. Literal `true` requires `NODE_ENV=development` or `test`; worker startup refuses it otherwise. It writes synthetic cache rows, so use only a disposable integration database. Intentionally absent from Compose. |
 
 The worker also receives `MAX_UPLOAD_MB`, `MAX_SESSION_UPLOAD_MB`,
 `MAX_MODELS_PER_SESSION`, and `STORAGE_RESERVE_MB`, because the ingest consumer
@@ -123,20 +120,17 @@ its run script (`docker/rootfs/usr/local/lib/print-farm/*-run.sh`); values are
 exported, never placed on a command line. The container's own environment
 snapshot (`/run/s6/container_environment`) is readable by root only.
 
-- `migrate`: only the owner URL plus the two runtime URLs; exits after
-  migrations and grants. The owner holds superuser only for the provisioning
-  step, while web and worker are not running.
-- `web`: explicit allowlist of its runtime DB URL, Redis URL, session/admin and
-  configured provider secrets, and web quota settings. It never receives the
-  migration/worker database URLs or any owner password.
-- `worker`: worker DB URL, authenticated Redis URL, storage paths, and worker
+- `migrate`: only the database path; exits after the snapshot and migrations.
+- `web`: explicit allowlist of the database path, session/admin and
+  configured provider secrets, and web quota settings.
+- `worker`: the database path, storage paths, and worker
   knobs only. It receives no session/admin/provider secrets. Heartbeat alerting
   is observed and sent by web. Each Orca process gets a private model copy and
   a minimal explicit, credential-free environment containing only process
   basics such as `PATH`, locale, `HOME`, and `XDG_RUNTIME_DIR`, under its own
   uid, which can read neither `/data`, `/data/secrets`, the environment
   snapshot nor another process's environment. The container's memory and PID
-  limits apply to everything in it — database and web included — not
+  limits apply to everything in it — web included — not
   individually to each Orca process; slicer and parse children run under
   `choom -n 1000` so the kernel reaps them first. The slicer timeout is per
   job. `STUB_SLICER` is never forwarded.

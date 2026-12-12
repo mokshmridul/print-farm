@@ -28,7 +28,7 @@ Both issues are now closed with enforcement outside the original proposal.
 
 | Finding | Resolution |
 | --- | --- |
-| Proxy trust could be broad, wrong, or omitted | `TRUSTED_PROXY_CIDR` is now required behind a proxy (since the single image, empty means "trust no forwarder", for direct local use). Startup accepts exactly one IPv4 host (`/32` optional) or IPv6 host (`/128` optional), rejects subnets/malformed/config syntax, and nginx returns 403 to every other transport peer. The host firewall is still mandatory. |
+| Proxy trust could be broad, wrong, or omitted | `TRUSTED_PROXY_CIDR` is now required. Startup accepts exactly one IPv4 host (`/32` optional) or IPv6 host (`/128` optional), rejects subnets/malformed/config syntax, and nginx returns 403 to every other transport peer. The host firewall is still mandatory. |
 | The outer edge could preserve forged forwarding headers | Deployment guidance and examples require the edge to overwrite `X-Real-IP` and `X-Forwarded-For`. Compose nginx overwrites them again, records safe `peer=`/`client=` fields, and forwards the original peer separately for diagnostics. |
 | App accepted arbitrary rate-limit key text | `clientIp()` accepts only a valid proxy-written `X-Real-IP`, canonicalizes IPv6, rejects zones/lists/ports/garbage, ignores `X-Forwarded-For`, and otherwise uses the fail-closed `unknown` bucket. This is hygiene, not a substitute for proxy trust. |
 | Admin brute-force control depended on per-IP fairness | Syntactically valid failed password checks also consume one IP-independent administrator-account budget (25 failures/15 minutes). Malformed/oversized inputs are rejected before this budget; bcrypt checks are admitted through a five-second cross-replica Redis lease, and successful and lock-busy attempts are refunded. |
@@ -91,20 +91,20 @@ administrators receive the canonical STL, not an archival source project.
 
 ## Remaining risks and recommendations
 
-- Deployment must still identify the actual transport peer, firewall port 7654
+- Deployment must still identify the actual transport peer, firewall port 8080
   to that exact source, and prove the outer edge overwrites inbound headers.
   Follow the staged checks in [DEPLOYMENT.md](DEPLOYMENT.md). If the observed
   peer is shared NAT/subnet-router infrastructure, use a dedicated path or
   authenticated proxy link (for example mTLS) rather than trusting unrelated
   callers behind that source.
-- `/api/health` remains publicly reachable and discloses only DB/Redis up/down
-  booleans. Keep it for monitoring or restrict it at the outer edge if that
+- `/api/health` remains publicly reachable and discloses only database and worker
+  up/down booleans. Keep it for monitoring or restrict it at the outer edge if that
   small disclosure is unnecessary.
 - Admin authentication remains one static password and 12-hour non-revocable
   JWTs. The new global failure cap bounds guesses but can itself be exhausted to
   delay an administrator. MFA or an external identity provider is the next
   meaningful improvement.
-- Geometry inspection is bounded, globally serialized by BullMQ, and no longer
+- Geometry inspection is bounded, globally serialized by the job queue, and no longer
   runs on the public web event loop. It still runs synchronously in the trusted
   worker orchestrator; a worst-case parser bug can disrupt slicing/heartbeat in
   that container. A short-lived credential-free child process or dedicated

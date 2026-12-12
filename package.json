@@ -2,26 +2,17 @@
   "name": "print-farm",
   "version": "1.0.0",
   "private": true,
-  "description": "Instant 3D-printing quotation system for self-hosted print shops",
+  "description": "Instant 3D-printing quotation system, self-hosted in one container",
   "license": "MIT",
   "engines": {
     "node": ">=24"
   },
   "packageManager": "pnpm@11.12.0",
   "scripts": {
-    "dev": "pnpm --parallel --filter @print/web --filter @print/worker dev",
-    "build": "pnpm --filter @print/db generate && pnpm -r build",
+    "dev": "pnpm --parallel --filter @print/server --filter @print/worker dev",
+    "build": "pnpm -r build",
     "test": "pnpm -r test",
-    "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
-    "db:migrate": "pnpm --filter @print/db migrate:dev",
-    "db:generate": "pnpm --filter @print/db generate"
-  },
-  "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "eslint": "^10.15.0",
-    "eslint-config-next": "^16.4.6",
-    "globals": "^17.12.0",
-    "typescript-eslint": "^8.73.0"
+    "db:migrate": "pnpm --filter @print/db migrate"
   }
 }

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { prisma, type Prisma } from "@print/db";
+import { all, insert, json, run, sql, transaction, type SlicerProfileUpload } from "@print/db";
 import {
   LAYER_HEIGHTS_UM,
   MATERIAL_IDS,
@@ -259,20 +259,17 @@ export interface FolderSyncResult {
 /** Bring the live presets in line with the folder. Run when the worker starts. */
 export async function syncProfilesFolder(deps: FolderSyncDeps): Promise<FolderSyncResult> {
   const plan = planProfilesFolder(await scanProfilesFolder(deps.root), deps.flatten);
-  const rows = await prisma.slicerProfileUpload.findMany({
-    where: { OR: [{ status: "ACTIVE" }, { source: "folder", status: { in: ["PENDING", "TESTING", "FAILED"] } }] },
-    select: { id: true, slot: true, source: true, sourceKey: true, status: true },
-  });
+  const rows = all<Pick<SlicerProfileUpload, "id" | "slot" | "source" | "sourceKey" | "status">>(sql`
+    SELECT "id", "slot", "source", "sourceKey", "status" FROM "SlicerProfileUpload"
+    WHERE "status" = 'ACTIVE' OR ("source" = 'folder' AND "status" IN ('PENDING', 'TESTING', 'FAILED'))`);
   const keyed = (status: string, key: string) => rows.some((r) => r.source === "folder" && r.sourceKey === key && r.status === status);
 
   // Slots the folder no longer fills go back to the installed preset. A slot
   // whose file changed keeps its old preset until the new one passes.
   const stale = rows.filter((r) => r.status === "ACTIVE" && r.source === "folder" && !plan.slots.has(r.slot as ProfileSlot));
   if (stale.length > 0) {
-    await prisma.slicerProfileUpload.updateMany({
-      where: { id: { in: stale.map((r) => r.id) } },
-      data: { status: "RETIRED", checkedAt: new Date() },
-    });
+    run(sql`UPDATE "SlicerProfileUpload" SET "status" = 'RETIRED', "checkedAt" = ${new Date()}
+      WHERE "id" IN ${sql.in(stale.map((r) => r.id))}`);
   }
 
   const due: [ProfileSlot, FolderPreset][] = [];
@@ -290,10 +287,7 @@ export async function syncProfilesFolder(deps: FolderSyncDeps): Promise<FolderSy
   const standing = new Set(plan.problems.map((p) => p.key));
   const cleared = rows.filter((r) => r.source === "folder" && r.status === "FAILED" && !standing.has(r.sourceKey ?? ""));
   if (cleared.length > 0) {
-    await prisma.slicerProfileUpload.updateMany({
-      where: { id: { in: cleared.map((r) => r.id) } },
-      data: { status: "RETIRED" },
-    });
+    run(sql`UPDATE "SlicerProfileUpload" SET "status" = 'RETIRED' WHERE "id" IN ${sql.in(cleared.map((r) => r.id))}`);
   }
 
   // A printer goes in with its processes, so they're tested together; each
@@ -302,18 +296,20 @@ export async function syncProfilesFolder(deps: FolderSyncDeps): Promise<FolderSy
   const batches = [...(printerSide.length ? [printerSide] : []), ...due.filter(([s]) => s.startsWith("filament:")).map((d) => [d])];
   for (const batch of batches) {
     const batchId = randomUUID();
-    await prisma.slicerProfileUpload.createMany({
-      data: batch.map(([slot, preset]) => ({
-        id: randomUUID(),
-        batchId,
-        slot,
-        originalName: `profiles/${preset.relPath}`.slice(0, 300),
-        presetName: preset.name,
-        raw: preset.raw as Prisma.InputJsonObject,
-        status: "PENDING" as const,
-        source: "folder",
-        sourceKey: preset.key,
-      })),
+    transaction(() => {
+      for (const [slot, preset] of batch) {
+        insert("SlicerProfileUpload", {
+          id: randomUUID(),
+          batchId,
+          slot,
+          originalName: `profiles/${preset.relPath}`.slice(0, 300),
+          presetName: preset.name,
+          raw: json(preset.raw),
+          status: "PENDING",
+          source: "folder",
+          sourceKey: preset.key,
+        });
+      }
     });
     await deps.enqueue(batchId);
   }
@@ -321,20 +317,18 @@ export async function syncProfilesFolder(deps: FolderSyncDeps): Promise<FolderSy
   // Report each problem once: the same file, unchanged, isn't reported again.
   const fresh = plan.problems.filter((p) => !keyed("FAILED", p.key));
   for (const p of fresh) {
-    await prisma.slicerProfileUpload.create({
-      data: {
-        id: randomUUID(),
-        batchId: randomUUID(),
-        slot: p.slot,
-        originalName: `profiles/${p.relPath}`.slice(0, 300),
-        presetName: p.name.slice(0, 200),
-        raw: p.raw as Prisma.InputJsonObject,
-        status: "FAILED",
-        error: p.message.slice(0, 2000),
-        checkedAt: new Date(),
-        source: "folder",
-        sourceKey: p.key,
-      },
+    insert("SlicerProfileUpload", {
+      id: randomUUID(),
+      batchId: randomUUID(),
+      slot: p.slot,
+      originalName: `profiles/${p.relPath}`.slice(0, 300),
+      presetName: p.name.slice(0, 200),
+      raw: json(p.raw),
+      status: "FAILED",
+      error: p.message.slice(0, 2000),
+      checkedAt: new Date(),
+      source: "folder",
+      sourceKey: p.key,
     });
   }
 

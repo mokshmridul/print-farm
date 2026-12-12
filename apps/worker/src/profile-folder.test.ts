@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zipSync, strToU8 } from "fflate";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { OrcaProfile, ProfileKind } from "@print/shared";
 import { planProfilesFolder, scanProfilesFolder, type FolderFlatten } from "./profile-folder";
 import { folderFor, sortProfiles } from "./profile-import";

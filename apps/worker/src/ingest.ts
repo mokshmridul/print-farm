@@ -11,10 +11,8 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
-import type { Job } from "bullmq";
-import type IORedis from "ioredis";
-import type { Logger } from "pino";
-import { Prisma, prisma } from "@print/db";
+import type { Logger } from "@print/shared/logger";
+import { get, insert, json, modelNotQuoted, run, sql, transaction, type ActiveJob, type Job } from "@print/db";
 import {
   INGEST_ADMISSION_KEY,
   UPLOAD_STORAGE_RESERVATION_KEY,
@@ -50,12 +48,14 @@ const RESERVATION_RE = new RegExp(`^\\d{1,15}:${UUID_PATTERN}$`, "i");
  * replay could persist the same upload twice. */
 export const INGEST_WORKER_OPTIONS = {
   concurrency: 1,
+  globalConcurrency: 1,
   maxStalledCount: 0,
-  lockDuration: 2 * 60_000,
+  lockDurationMs: 2 * 60_000,
 } as const;
 
 export interface IngestProcessorContext {
-  redis: Pick<IORedis, "zrem">;
+  /** Shared scored-set store holding admission markers and storage reservations. */
+  store: { zrem(key: string, member: string): Promise<unknown> };
   log: Pick<Logger, "info" | "warn">;
   /** Tests only: overrides for the parse child spawn. */
   parse?: ParseRunnerOptions;
@@ -288,10 +288,9 @@ async function persistPreparedUpload(
     }
 
     transactionStarted = true;
-    await prisma.$transaction(async (tx) => {
+    transaction(() => {
       for (const entry of pending) {
-        await tx.uploadedModel.create({
-          data: {
+        insert("UploadedModel", {
             id: entry.id,
             sessionId,
             originalName: entry.model.originalName,
@@ -306,16 +305,9 @@ async function persistPreparedUpload(
             ...(entry.model.partCount ? { partCount: entry.model.partCount } : {}),
             ...(source ? { sourceFormat: source.format } : {}),
             ...(entry.thumbPath ? { thumbPath: entry.thumbPath } : {}),
-            ...(entry.model.defaultConfig
-              ? { defaultConfig: entry.model.defaultConfig as Prisma.InputJsonValue }
-              : {}),
-            ...(entry.model.sourceConfig
-              ? { sourceConfig: entry.model.sourceConfig as Prisma.InputJsonValue }
-              : {}),
-            ...(entry.model.lockedConfig
-              ? { lockedConfig: entry.model.lockedConfig as Prisma.InputJsonValue }
-              : {}),
-          },
+            ...(entry.model.defaultConfig ? { defaultConfig: json(entry.model.defaultConfig) } : {}),
+            ...(entry.model.sourceConfig ? { sourceConfig: json(entry.model.sourceConfig) } : {}),
+            ...(entry.model.lockedConfig ? { lockedConfig: json(entry.model.lockedConfig) } : {}),
         });
       }
     });
@@ -326,12 +318,10 @@ async function persistPreparedUpload(
     let mayRemoveArtifacts = true;
     if (transactionStarted && pending.length > 0) {
       try {
-        // Covers a connection failure with an ambiguous COMMIT result. These
-        // ids have not been returned to the customer, and the quotation fence
-        // prevents deleting anything that somehow became attached.
-        await prisma.uploadedModel.deleteMany({
-          where: { id: { in: pending.map((model) => model.id) }, items: { none: {} } },
-        });
+        // Covers an ambiguous COMMIT result (e.g. a busy timeout after the
+        // write). These ids have not been returned to the customer, and the
+        // quotation fence prevents deleting anything that somehow became attached.
+        run(sql`DELETE FROM "UploadedModel" WHERE "id" IN ${sql.in(pending.map((model) => model.id))} AND ${modelNotQuoted}`);
       } catch (cleanupError) {
         mayRemoveArtifacts = false;
         log.warn(
@@ -393,13 +383,10 @@ async function processValidatedJob(
       );
     }
 
-    const [count, aggregate] = await Promise.all([
-      prisma.uploadedModel.count({ where: { sessionId: data.sessionId, items: { none: {} } } }),
-      prisma.uploadedModel.aggregate({
-        where: { sessionId: data.sessionId, items: { none: {} } },
-        _sum: { sizeBytes: true },
-      }),
-    ]);
+    const usage = get<{ count: number; bytes: number | null }>(sql`
+      SELECT count(*) AS "count", sum("sizeBytes") AS "bytes" FROM "UploadedModel"
+      WHERE "sessionId" = ${data.sessionId} AND ${modelNotQuoted}`) ?? { count: 0, bytes: null };
+    const count = Number(usage.count);
     if (count + models.length > config.maxModelsPerSession) {
       rejectUpload(
         "TOO_MANY_MODELS",
@@ -408,7 +395,7 @@ async function processValidatedJob(
         } more model(s)`,
       );
     }
-    if ((aggregate._sum.sizeBytes ?? 0) + prepared.result.totalBytes > config.maxSessionUploadBytes) {
+    if (Number(usage.bytes ?? 0) + prepared.result.totalBytes > config.maxSessionUploadBytes) {
       rejectUpload(
         "SESSION_STORAGE_LIMIT",
         `Active quote files are limited to ${Math.round(config.maxSessionUploadBytes / 1024 / 1024)} MB in total`,
@@ -480,13 +467,13 @@ export async function terminalCleanup(
   if (identity.reservationMember) {
     cleanups.push({
       label: "storage reservation",
-      run: () => context.redis.zrem(UPLOAD_STORAGE_RESERVATION_KEY, identity.reservationMember!),
+      run: () => context.store.zrem(UPLOAD_STORAGE_RESERVATION_KEY, identity.reservationMember!),
     });
   }
   if (identity.ticket) {
     cleanups.push({
       label: "queue admission",
-      run: () => context.redis.zrem(INGEST_ADMISSION_KEY, identity.ticket!),
+      run: () => context.store.zrem(INGEST_ADMISSION_KEY, identity.ticket!),
     });
   }
 
@@ -505,9 +492,9 @@ export async function terminalCleanup(
 }
 
 /** Consume one queued upload. Expected customer errors are stored back into the
- * job data; the raw BullMQ failure reason remains generic and is never an API. */
+ * job data; the raw queue failure reason remains generic and is never an API. */
 export async function processIngestJob(
-  job: Job<IngestJobData, IngestJobResult>,
+  job: ActiveJob<IngestJobData, IngestJobResult>,
   context: IngestProcessorContext,
 ): Promise<IngestJobResult> {
   let data: IngestJobData | null = null;

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Next.js as the unprivileged nextjs user on 127.0.0.1:3000 — reachable only
+# The Bun server as the unprivileged storage user on 127.0.0.1:3001: every
+# page, /assets/ and /api route. Reachable only
 # through nginx. Its environment is built from scratch: an explicit allowlist,
 # so nothing else the container was given (or the worker's credential) leaks in.
 PF_COMPONENT=web
@@ -11,11 +12,10 @@ e=(
   HOME=/tmp
   LANG=en_US.UTF-8
   NODE_ENV=production
-  PORT=3000
-  HOSTNAME=127.0.0.1
+  "PORT=$WEB_PORT"
+  API_HOST=127.0.0.1
   "APP_ORIGIN=$(conf APP_ORIGIN http://localhost:7654)"
-  "DATABASE_URL=$(web_db_url)"
-  "REDIS_URL=$(redis_url)"
+  "DATABASE_PATH=$DB_FILE"
   "SESSION_SECRET=$(session_secret)"
   "UPLOAD_DIR=$UPLOAD_DIR"
   "PDF_DIR=$PDF_DIR"
@@ -67,4 +67,4 @@ cd /app
 # the orchestrator creates: run with the conventional default, as before.
 umask 022
 exec_with_env e s6-setuidgid "$STORAGE_USER" \
-  sh -c 'node /app/scripts/validate-env.mjs && echo "[web] Starting Next.js on 127.0.0.1:${PORT}" && exec node apps/web/server.js'
+  sh -c 'bun apps/server/scripts/validate-env.mjs && echo "[web] Starting the server on 127.0.0.1:${PORT}" && exec bun apps/server/index.ts'

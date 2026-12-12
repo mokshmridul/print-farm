@@ -1,5 +1,4 @@
 .git
-.github
 .gitignore
 .env
 .env.*
@@ -8,16 +7,12 @@
 node_modules
 **/node_modules
 .pnpm-store
-**/.next
 **/dist
 **/coverage
 *.log
 
 data
-profiles
 transfer
-backups
-.selfhost
 *.stl
 *.3mf
 *.obj

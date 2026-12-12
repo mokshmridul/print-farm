@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "bun:test";
 import { CATALOG } from "./catalog";
 import { estimateCompletionDate } from "./completion-date";
 import {
@@ -197,7 +197,7 @@ describe("estimateCompletionDate", () => {
 });
 
 describe("sliceJobId", () => {
-  it("is colon-free so BullMQ never splits it into Redis key segments", () => {
+  it("is colon-free", () => {
     const attemptId = "11111111-1111-4111-8111-111111111111";
     const id = sliceJobId("a".repeat(64), "PLA:200:15:auto", attemptId);
     expect(id).not.toContain(":");

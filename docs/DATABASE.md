@@ -1,8 +1,26 @@
 # Database
 
-PostgreSQL is accessed through Prisma. The schema is
-[`packages/db/prisma/schema.prisma`](../packages/db/prisma/schema.prisma); the
-generated client is re-exported by `@print/db`.
+One SQLite file (`/data/db/print.sqlite`, WAL mode) on a Docker volume shared
+by the api and worker containers on the same host. There is no database server,
+and no Redis: the job queue and the short-lived keys (rate limits, locks,
+storage reservations, caches, the worker heartbeat) are tables in the same file.
+
+Code reaches it through `@print/db` (`packages/db`): plain SQL over Bun's
+built-in `bun:sqlite` (the API server, migrations, tests) or Node 24's
+`node:sqlite` (the worker bundle), with no query builder or ORM. The row types
+are hand-written in
+[`packages/db/src/schema.ts`](../packages/db/src/schema.ts) and the schema in
+[`packages/db/migrations/`](../packages/db/migrations/).
+
+Value conventions (applied by `packages/db/src/sqlite.ts`):
+
+- ids are TEXT UUIDs; enums are TEXT with a `CHECK`;
+- timestamps are INTEGER epoch milliseconds (UTC), returned as `Date`;
+- JSON columns are TEXT, written with `json(value)` and returned parsed;
+- the former `Decimal` gram/millimetre columns are REAL.
+
+Never put the file on a network filesystem: WAL needs both processes on one
+kernel.
 
 ## Money and units
 
@@ -40,45 +58,88 @@ Pipeline version invalidates results after Orca or machine/process/filament
 profile changes. Colour and quantity remain excluded because they do not affect
 toolpaths.
 
-## Migrations and privileges
+## Migrations
 
-Development:
+Migrations are numbered SQL files (`packages/db/migrations/NNNN_name.sql`).
+`packages/db/src/migrate.ts` applies the pending ones in order, each in its own
+`BEGIN IMMEDIATE` transaction, and records name and checksum in
+`schema_migrations`; editing an applied migration is an error, not a silent
+skip. Add a new file rather than editing an old one.
 
 ```bash
-DATABASE_URL=postgresql://print:print@localhost:5433/print \
-  pnpm --filter @print/db migrate:dev --name <change>
-pnpm --filter @print/db generate
+DATABASE_PATH=./.data/print.sqlite pnpm db:migrate     # development
+docker compose restart                                 # the image migrates on every start
 ```
 
-Production does not migrate from the web process. On every start the image's
-one-shot `migrate` step (`docker/rootfs/usr/local/lib/print-farm/migrate.sh`)
-applies migrations as the schema owner `print_owner`, then provisions two
-distinct runtime roles:
+Production does not migrate from a serving process. The image's `migrate`
+one-shot (Bun running `packages/db/src/cli.ts` over the `.sql` files, after a
+snapshot when the image version changed) runs first, and web and worker start only after
+it exits successfully.
 
-- web: application DML except `UploadedModel` insert and trusted slice-output
-  columns; no schema/DDL privileges
-- worker: model select/insert/update/delete, slice read/update, quotation
-  read/delete, and quotation-item read grants only
+## Queries
 
-Upload row creation belongs exclusively to the FIFO ingest consumer. Moving
-`UploadedModel INSERT` from web to worker makes the single global consumer the
-database-enforced session-limit fence; the privilege is moved, not duplicated.
+Queries are `sql` tagged templates run with `all`, `get` or `run`
+([`packages/db/src/db.ts`](../packages/db/src/db.ts)):
 
-Public database/schema creation is revoked. Web and worker start only after the
-migration step exits successfully. The owner is not a superuser; it holds
-superuser only while the runtime roles are (re)defined, before web and worker
-start. Every deployment reapplies grants so a
-new table is inaccessible until the provisioning allowlist is deliberately
-updated.
+```ts
+const rows = all<UploadedModel>(sql`
+  SELECT * FROM "UploadedModel"
+  WHERE "sessionId" = ${sessionId} AND ${modelNotQuoted}
+  ORDER BY "createdAt"`);
+```
 
-To rerun it, restart the container (`docker compose restart`).
+- every `${value}` becomes a bound `?` parameter, never SQL text; a nested
+  `sql` fragment is spliced in, which is how optional clauses are built
+  (`${cond ? sql`AND …` : sql.empty}`);
+- `sql.in(list)` is an `IN` list (an empty list matches nothing), `sql.set(obj)`
+  an `UPDATE … SET` list, `sql.id(name)` a checked, quoted identifier;
+- `insert(table, row, conflict?)` and `insertReturning` write one row, leaving
+  out `undefined` keys so column defaults apply;
+- `run()` returns `{ changes }`, which the guarded statements check.
 
-Review SQL before deploying. The role-provisioning task refuses shared roles,
-short/placeholder passwords, inherited roles, or runtime roles that own
-database objects.
+Both drivers are synchronous, and so is this API.
 
-Production runs PostgreSQL 18 (Ubuntu 26.04's), inside the image; development
-and CI use PostgreSQL 16, which this schema also supports.
+## Concurrency
+
+Every write transaction is `BEGIN IMMEDIATE`, so two writers queue on SQLite's
+lock (with a 5 s busy timeout) instead of failing on upgrade. Nested
+`transaction()` calls join the outer one. A transaction body is synchronous
+(an async one throws): with no `await` inside, nothing else in the process can
+run on the connection mid-transaction. Rules that Postgres enforced with row
+locks or role grants are written as guarded statements and tested as such: for
+example, a model is deleted only `WHERE NOT EXISTS` a quotation item that
+references it (`modelNotQuoted`), and a quotation status changes only if it is
+still the status the admin saw.
+
+## Jobs and short-lived keys
+
+`packages/db/src/jobs.ts` replaces BullMQ: one `jobs` row per job, claimed with
+a lease in one transaction, retried with backoff, failed (ingest) or retried
+(slice) when its lease expires, and swept after its retention. FIFO order is
+insertion order (`rowid`). The ingest queue's global concurrency of one is
+enforced inside the claim. `packages/db/src/kv.ts` replaces the Redis keys
+(`kv` for values with optional expiry, `kv_zset` for scored members).
+
+## Backups
+
+`docker compose exec -T print-farm print-farm backup > print-$(date +%F).sqlite`
+writes a consistent snapshot (`VACUUM INTO`) while the shop keeps running.
+`print-farm restore < print-….sqlite` runs `PRAGMA integrity_check` on the file
+before replacing anything, pauses web and worker meanwhile, keeps the database
+it replaces in `data/backups/`, and migrates the snapshot. See
+[MAINTENANCE.md](MAINTENANCE.md). Admin → Settings → *Backup & restore* does
+the same from the browser (the database restore goes through the container's
+root `restore` service), and also backs up settings, presets, server settings
+and customer files, as one `.tar` bundle or part by part.
+
+## Moving from PostgreSQL
+
+Older installs kept their data in PostgreSQL. `packages/db/src/pg-import.ts`
+(with [`scripts/pg-export.sh`](../scripts/pg-export.sh)) imports an export of
+every application table in one transaction, reads every row back and compares
+it column by column, and checks foreign keys before committing:
+`bun packages/db/src/pg-import-cli.ts <export dir>` with `DATABASE_PATH` set,
+on a freshly migrated database.
 
 ## PII
 
@@ -87,4 +148,4 @@ table. The daily worker deletes terminal quotation rows, their cascaded items
 and history, PDFs, and now-orphaned models after the
 `QUOTATION_RETENTION_DAYS` threshold (90 days by default and at most).
 Non-terminal quotations remain until the operator closes or cancels them.
-Treat database dumps and any exports as sensitive PII.
+Treat the database file, its backups and any exports as sensitive PII.

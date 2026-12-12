@@ -73,9 +73,9 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-}
     # OrcaSlicer passes 4 GB RSS on ~220 MB STLs, and a parse of a model at the
     # MAX_XML_ELEMENTS ceiling can take ~3.4 GB while a slice runs; the database,
-    # web and Redis share this limit too. Slicer and parse children run under
+    # web shares this limit too. Slicer and parse children run under
     # `choom -n 1000`, so if it is exceeded the kernel reaps them first and the
-    # customer gets a slice/parse error rather than the database being killed.
+    # customer gets a slice/parse error rather than the web or worker dying.
     mem_limit: ${PRINT_MEMORY:-12g}
     memswap_limit: ${PRINT_MEMORY:-12g}
     pids_limit: 1024
